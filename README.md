@@ -4,12 +4,6 @@
 
 Each tool can be installed independently via `curl | bash`:
 
-### Alacritty
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/sidhantunnithan/dotfiles/main/alacritty/setup.bash | bash
-```
-
 ### Kitty
 
 ```bash
@@ -18,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/sidhantunnithan/dotfiles/main/kitty
 
 ### JetBrainsMono Nerd Font
 
-Installed or upgraded to the latest release by the kitty and alacritty setups;
+Installed or upgraded to the latest release by the kitty setup;
 it can also be run on its own.
 
 ```bash
@@ -28,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/sidhantunnithan/dotfiles/main/fonts
 ### STIX Two Math (Linux)
 
 Fallback font for symbols JetBrains Mono lacks (e.g. Claude Code's `⏵`). macOS
-ships the same file; the kitty and alacritty setups install it on Linux.
+ships the same file; the kitty setup installs it on Linux.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sidhantunnithan/dotfiles/main/fonts/stix-math.bash | bash

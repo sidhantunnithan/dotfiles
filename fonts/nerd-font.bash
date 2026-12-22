@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 
-# Installs or upgrades JetBrainsMono Nerd Font to the latest release. Shared by
-# kitty/setup.bash and alacritty/setup.bash so the two stop drifting apart.
+# Installs or upgrades JetBrainsMono Nerd Font to the latest release. Run by
+# kitty/setup.bash.
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 TAG="nerd-font"
