@@ -202,12 +202,14 @@ version_le() {
 # dangling flavor reference: it writes "Failed to read flavor ..." straight to
 # the tty (bypassing the pipe) and then blocks on "Press <Enter> to continue".
 # </dev/null guarantees the probe can never wait for a keypress.
+# Older releases print `Yazi 25.5.31 (...)`, newer ones put `Version: 26.9.1 (...)`
+# on its own line.
 yazi_version() {
   local bin="${1:-yazi}"
   local probe_dir version
   probe_dir="$(mktemp -d)"
   version="$(XDG_CONFIG_HOME="$probe_dir" "$bin" --version </dev/null 2>/dev/null |
-    sed -n 's/^Yazi \([0-9][0-9.]*\).*/\1/p')" || true
+    sed -n -e 's/^Yazi \([0-9][0-9.]*\).*/\1/p' -e 's/^ *Version: \([0-9][0-9.]*\).*/\1/p')" || true
   rm -rf "$probe_dir"
   printf '%s\n' "$version"
 }
