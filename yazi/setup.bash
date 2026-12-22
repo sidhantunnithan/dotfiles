@@ -3,47 +3,128 @@ set -euo pipefail
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 # Same block in every script, so each one still works alone via `curl | bash`.
-# Logs go to stderr. Command output goes to $LOG and is only shown on failure.
-STEP_I=0 STEP="" DRY_RUN="" SPIN_PID="" DL_PID="" ERR_AT="" QUIET_AT="" QUIET_FROM=1 FAIL_LINES=()
+# Copied from log.bash in the cli-logging-style skill. Logs go to stderr. Command
+# output goes to $LOG and is only shown on failure.
+STEP_I=0 STEP="" STEP_T=0 STEP_OPEN="" DRY_RUN="${DRY_RUN:-}" ASSUME_YES="${ASSUME_YES:-}" JSON="${JSON:-}" SPIN_PID="" DL_PID=""
+ERR_AT="" QUIET_AT="" QUIET_FROM=1 FAIL_MSG="" FAIL_HINT=""
 LOG="$(mktemp)"
-if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; fi
+for arg in "$@"; do
+  if [[ "$arg" == "--dry-run" ]]; then DRY_RUN=1; fi
+  if [[ "$arg" == "--yes" ]]; then ASSUME_YES=1; fi
+  if [[ "$arg" == "--json" ]]; then JSON=1; fi
+done
 
-if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
-  FANCY=1 CLR=$'\r\033[K' RESET=$'\033[0m' BOLD=$'\033[1m' DIM=$'\033[2m'
-  RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[36m'
-else
-  FANCY="" CLR="" RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN=""
+# Color and animation are separate: NO_COLOR turns off color only. NO_ANIMATION
+# is for screen readers, CI and anything else that handles redraws badly.
+COLOR="" ANIMATE=""
+if [[ -t 2 && "${TERM:-dumb}" != "dumb" ]]; then
+  COLOR=1
+  if [[ -z "${CI:-}${NO_ANIMATION:-}" ]]; then ANIMATE=1; fi
 fi
+if [[ -n "${FORCE_COLOR:-}" ]]; then COLOR=1; fi
+if [[ -n "${NO_COLOR:-}" ]]; then COLOR=""; fi
 
-# Strips control characters, so versions, paths and command output can't restyle
-# the terminal. hl (cyan) and fn (bold) are for values inside a dimmed detail.
-clean() { printf '%s' "$*" | LC_ALL=C tr -d '\000-\037\177'; }
-hl()    { printf '%s' "${RESET}${CYAN}$(clean "$*")${RESET}${DIM}"; }
-fn()    { printf '%s' "${RESET}${BOLD}$(clean "$*")${RESET}${DIM}"; }
+RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN=""
+if [[ -n "$COLOR" ]]; then
+  RESET=$'\033[0m' BOLD=$'\033[1m' DIM=$'\033[2m'
+  RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[36m'
+fi
+CLR=""
+if [[ -n "$ANIMATE" ]]; then CLR=$'\r\033[K'; fi
 
-event() { printf '%s\n' "${CLR}$1$2${RESET} $3${RESET}" >&2; }
-warn()  { event "$YELLOW" "⚠" "$1"; }
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]8* | *[Uu][Tt][Ff]-8*)
+    G_OPEN="›" G_OK="✓" G_SKIP="–" G_DRY="○" G_DOWN="↓" G_SCAN="⌕" G_RETRY="⟳" G_WARN="⚠" G_FAIL="✗"
+    DOT="·" BAR_ON="━" BAR_OFF="─" RAIL_TOP="╭─" RAIL="│" RAIL_END="╰─"
+    FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
+  *)
+    G_OPEN=">" G_OK="+" G_SKIP="-" G_DRY="o" G_DOWN="v" G_SCAN="?" G_RETRY="~" G_WARN="!" G_FAIL="x"
+    DOT="-" BAR_ON="=" BAR_OFF="-" RAIL_TOP="+-" RAIL="|" RAIL_END="+-"
+    FRAMES=("-" "\\" "|" "/") ;;
+esac
+
+# Strips escape sequences and control characters, so versions, filenames and
+# server messages can't restyle the terminal. Use hl (cyan: ids, versions,
+# hosts) and fn (bold: files) for any value that comes from outside.
+clean() {
+  printf '%s' "$*" | LC_ALL=C sed $'s/\033\\[[0-9;?]*[A-Za-z]//g' | LC_ALL=C tr -d '\000-\037\177'
+}
+json_str() { printf '"%s"' "$(clean "$*" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+hl() { printf '%s' "${RESET}${CYAN}$(clean "$*")${RESET}${DIM}"; }
+fn() { printf '%s' "${RESET}${BOLD}$(clean "$*" | sed "s|^$HOME/|~/|")${RESET}${DIM}"; }
+path() { # <path>: name and size, or just the name in a dry run that never made it
+  fn "$1"
+  if [[ -e "$1" ]]; then printf '%s' " ${DOT} $(du -sh "$1" | awk '{print $1}')"; fi
+}
+
+size() { # <bytes>
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1e6) printf "%.1f MB", b / 1e6; else if (b >= 1e3) printf "%.1f KB", b / 1e3; else printf "%d B", b }'
+}
+
+took() { # <seconds>: nothing under 2s, where it would only be noise
+  if (($1 >= 60)); then printf '%dm %02ds' $(($1 / 60)) $(($1 % 60));
+  elif (($1 >= 2)); then printf '%ds' "$1"; fi
+}
+
+# Lines logged inside a step are its children. The first one prints the step as a
+# heading, and they and the result go under it, indented to the step's text.
+event() { # <color> <glyph> <text>
+  step_open
+  line "$@"
+}
+line() { printf '%s\n' "${CLR}$(indent)$1$2${RESET} $3${RESET}" >&2; }
+indent() { if [[ -n "$STEP_OPEN" ]]; then printf '%*s' $((2 * ${#STEPS} + 4)) ""; fi; }
+step_open() {
+  [[ -n "$STEP" && -z "$STEP_OPEN" ]] || return 0
+  local spinning="$SPIN_PID"
+  spin_stop # may find that the heartbeat has printed the heading
+  if [[ -z "$STEP_OPEN" ]]; then
+    line "$CYAN" "$G_OPEN" "$(step_no) ${STEP}"
+    STEP_OPEN=1
+  fi
+  if [[ -n "$spinning" ]]; then spin_start; fi
+}
+warn()  { event "$YELLOW" "$G_WARN" "$1"; }
+retry() { event "$YELLOW" "$G_RETRY" "$1"; }
+scan()  { event "$CYAN" "$G_SCAN" "$1"; }
 note()  { event "$DIM" " " "${DIM}$1"; }
+
+header() { printf '%s\n\n' "${BOLD}$1${RESET}${2:+ ${DIM}${DOT} $2${RESET}}" >&2; }
 
 panel() { # <color> <title> <line>...
   local color="$1" title="$2" line
   shift 2
-  if [[ -z "$FANCY" ]]; then
-    printf '%s\n' "$title" >&2
-    for line in "$@"; do printf '  %s\n' "$line" >&2; done
-    return 0
-  fi
-  printf '%s\n' "${CLR}${color}╭─ ${BOLD}${title}${RESET}" >&2
-  for line in "$@"; do printf '%s\n' "${color}│${RESET} ${line}${RESET}" >&2; done
-  printf '%s\n' "${color}╰─${RESET}" >&2
+  printf '\n%s\n' "${color}${RAIL_TOP} ${BOLD}${title}${RESET}" >&2
+  for line in "$@"; do printf '%s\n' "${color}${RAIL}${RESET} ${line}${RESET}" >&2; done
+  printf '%s\n' "${color}${RAIL_END}${RESET}" >&2
 }
 
+step_no() { printf "${DIM}%${#STEPS}d/%d${RESET}" "$STEP_I" "$STEPS"; }
+
+# The frame sits where the final glyph goes, so the line resolves in place. The
+# text is cut to the terminal width: a wrapped line can't be redrawn with \r.
 spin_start() {
-  [[ -n "$FANCY" ]] || return 0
+  spin_stop
+  if [[ -z "$ANIMATE" ]]; then
+    heartbeat &
+    SPIN_PID=$!
+    return 0
+  fi
+  local cols text pad
+  cols="$( (stty size < /dev/tty) 2> /dev/null | awk '{print $2}' || true)"
+  if ((${cols:-0} < 20)); then cols=80; fi # some terminals report 0
+  text="$(clean "$STEP")"
+  text="$(step_no) ${text:0:$((cols - 2 * ${#STEPS} - 5))}"
+  if [[ -n "$STEP_OPEN" ]]; then text="${DIM}working${RESET}"; fi
+  text=" ${text}"
+  pad="$(indent)"
+  printf '\033[?25l' >&2
   (
+    sleep 0.2 # quick steps never flash a spinner
     while kill -0 $$ 2> /dev/null; do
-      for frame in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
-        printf '%s' "${CLR}${BOLD}${CYAN}›${RESET} ${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP} ${CYAN}${frame}${RESET}" >&2
+      for frame in "${FRAMES[@]}"; do
+        printf '%s' "${CLR}${pad}${CYAN}${frame}${RESET}${text}" >&2
         sleep 0.1
       done
     done
@@ -51,50 +132,107 @@ spin_start() {
   SPIN_PID=$!
 }
 
+# Without a spinner a long step would look hung to an agent or in a CI log, so it
+# prints its heading after 10s and a line every minute. The file tells the
+# parent shell that the heading is out. sleep must not hold the caller's pipes.
+heartbeat() {
+  local spent next=10
+  if [[ -n "$STEP_OPEN" ]]; then next=$(((SECONDS - STEP_T) / 60 * 60 + 60)); fi
+  while kill -0 $$ 2> /dev/null; do
+    spent=$((SECONDS - STEP_T))
+    if ((spent >= next)); then
+      if [[ -z "$STEP_OPEN" ]]; then
+        : > "$LOG.open"
+        line "$CYAN" "$G_OPEN" "$(step_no) ${STEP}"
+        STEP_OPEN=1
+      else
+        line "$DIM" " " "${DIM}still working ${DOT} $(took "$spent")"
+      fi
+      next=$((spent / 60 * 60 + 60))
+    fi
+    sleep 1 > /dev/null 2>&1
+  done
+}
+
+# Call before anything else draws or asks on the terminal (prompts, sudo).
 spin_stop() {
   [[ -n "$SPIN_PID" ]] || return 0
   kill "$SPIN_PID" 2> /dev/null || true
   wait "$SPIN_PID" 2> /dev/null || true
   SPIN_PID=""
-  printf '%s' "$CLR" >&2
+  if [[ -n "$ANIMATE" ]]; then printf '%s\033[?25h' "$CLR" >&2; fi
+  if [[ -e "$LOG.open" ]]; then
+    rm -f "$LOG.open"
+    STEP_OPEN=1
+  fi
 }
 
-# Usage: if step "text"; then ...; ok "detail"; fi
-# In a dry run it logs the step and returns 1, so the body is skipped.
+# Use as `if step "text"; then ...; ok; fi`. A dry run logs the step and returns
+# 1, so the body is skipped. `set -e` still applies inside the body.
 step() {
-  STEP_I=$((STEP_I + 1)) STEP="$1"
+  STEP_I=$((STEP_I + 1)) STEP="$1" STEP_T=$SECONDS STEP_OPEN=""
   if [[ -n "$DRY_RUN" ]]; then
-    ok "dry run"
+    resolve "$DIM" "$G_DRY" ""
     return 1
   fi
   spin_start
 }
 
-resolve() { # <color> <glyph> [detail]
+resolve() { # <color> <glyph> <detail> [word when there is no detail]
+  local time
   spin_stop
-  event "$1" "$2" "${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP}${3:+ ${DIM}· $3}"
+  time="$(took $((SECONDS - STEP_T)))"
+  time="${time:+ ${DIM}${DOT} $time}"
+  if [[ -n "$STEP_OPEN" ]]; then
+    line "$1" "$2" "${DIM}${3:-${4:-done}}${time}"
+  else
+    line "$1" "$2" "$(step_no) ${STEP}${3:+ ${DIM}${DOT} $3}${time}"
+  fi
+  STEP="" STEP_OPEN=""
 }
-ok()   { resolve "$GREEN" "✓" "${1:-}"; }
-skip() { resolve "$YELLOW" "⚠" "${1:-}"; }
+ok()      { resolve "$GREEN" "$G_OK" "${1:-}"; }
+skip()    { resolve "$DIM" "$G_SKIP" "${1:-}" "skipped"; }    # nothing to do
+ok_warn() { resolve "$YELLOW" "$G_WARN" "${1:-}" "partly done"; } # finished, but not fully
 
+# stdin is closed: a hidden prompt would hang, and under `curl | bash` the
+# command would eat the rest of the script.
 quiet() {
   QUIET_AT="line ${BASH_LINENO[0]}: $*"
   QUIET_FROM=$(($(wc -l < "$LOG") + 1))
   "$@" >> "$LOG" 2>&1 < /dev/null || return
 }
-fail()  { FAIL_LINES=("$@"); exit 1; }
 
-saved() { # <path>...
-  local path lines=()
+fail() { FAIL_MSG="$1" FAIL_HINT="${2:-}"; exit 1; } # <what went wrong> [how to fix it]
+
+finish() { # <title> <line>...
+  local title="$1" time
+  shift
+  time="$(took "$SECONDS")"
   if [[ -n "$DRY_RUN" ]]; then
-    panel "$GREEN" "dry run" "nothing was changed"
+    panel "$DIM" "dry run" "nothing was changed"
+  else
+    panel "$GREEN" "$title${time:+ ${RESET}${DIM}${DOT} $time}" "$@"
+  fi
+}
+
+# Asks on the terminal even when stdin is the script. Returns 1 for "no". With
+# nobody to ask it says so and returns 2.
+confirm() { # <question>
+  local answer=""
+  if [[ -n "$ASSUME_YES" ]]; then
+    note "$1 yes (--yes)"
     return 0
   fi
-  for path in "$@"; do
-    [[ -e "$path" ]] || continue
-    lines+=("${BOLD}$(clean "$path")${RESET} ${DIM}· $(du -sh "$path" | awk '{print $1}')")
-  done
-  panel "$GREEN" "saved" "${lines[@]}"
+  step_open
+  spin_stop
+  if [[ -n "${CI:-}${NONINTERACTIVE:-}" ]] || ! { : < /dev/tty; } 2> /dev/null; then
+    note "$1 no terminal to ask on, assuming no"
+    spin_start
+    return 2
+  fi
+  read -r -p "$(indent)${CYAN}?${RESET} $1 [y/N] " answer < /dev/tty || true
+  spin_start
+  [[ "$answer" =~ ^[Yy] ]]
 }
 
 on_exit() {
@@ -102,23 +240,29 @@ on_exit() {
   set +e
   if [[ -n "$DL_PID" ]]; then kill "$DL_PID" 2> /dev/null; fi
   spin_stop
-  if ((status == 130)); then
-    warn "interrupted"
+  if ((status == 130 || status == 143)); then
+    if [[ -n "$STEP" ]]; then ok_warn "interrupted"; else warn "interrupted"; fi
+    if [[ -n "$JSON" ]]; then echo '{"error": "interrupted"}'; fi
   elif ((status != 0)); then
-    if [[ -n "$STEP" ]]; then resolve "$RED" "✗"; fi
-    if ((${#FAIL_LINES[@]})); then
-      for line in "${FAIL_LINES[@]}"; do lines+=("$(clean "$line")"); done
+    if [[ -n "$STEP" ]]; then resolve "$RED" "$G_FAIL" "" "failed"; fi
+    if [[ -n "$FAIL_MSG" ]]; then
+      lines=("$(clean "$FAIL_MSG")")
+      if [[ -n "$FAIL_HINT" ]]; then lines+=("${DIM}fix ${DOT}${RESET} $(clean "$FAIL_HINT")"); fi
     else
       # A failed quiet is trapped as its own `return`; show what it was running.
-      if [[ "$ERR_AT" == *": return" ]]; then ERR_AT="$QUIET_AT"; fi
-      lines=("$(clean "$ERR_AT") ${DIM}· exit ${status}")
-      while IFS= read -r line; do
-        lines+=("${DIM}$(clean "$line")")
-      done < <(tail -n "+$QUIET_FROM" "$LOG" | tail -n 10)
-      lines+=("full log · ${BOLD}${LOG}")
+      # Anything else already printed its own error.
+      if [[ "$ERR_AT" == *": return" ]]; then
+        while IFS= read -r line; do
+          lines+=("${DIM}$(clean "$line")")
+        done < <(tail -n "+$QUIET_FROM" "$LOG" | tail -n 10)
+        ERR_AT="$QUIET_AT"
+      fi
+      lines=("$(clean "$ERR_AT") ${DIM}${DOT} exit ${status}" ${lines[@]+"${lines[@]}"})
+      lines+=("${DIM}full log ${DOT}${RESET} ${BOLD}${LOG}")
     fi
     panel "$RED" "failed" "${lines[@]}"
-    if ((${#FAIL_LINES[@]})); then rm -f "$LOG"; fi
+    if [[ -n "$JSON" ]]; then echo "{\"error\": $(json_str "${FAIL_MSG:-$ERR_AT, exit $status}")}"; fi
+    if [[ -n "$FAIL_MSG" ]]; then rm -f "$LOG"; fi
     exit 1
   fi
   rm -f "$LOG"
@@ -126,40 +270,52 @@ on_exit() {
 set -E
 trap 'ERR_AT="line $LINENO: $BASH_COMMAND"' ERR
 trap 'exit 130' INT
+trap 'exit 143' TERM
 trap on_exit EXIT
 
 # Gives up on a server that doesn't answer in 10s or sends nothing for 30s.
 CURL=(curl --connect-timeout 10 --speed-limit 1 --speed-time 30)
 
-# Downloads with a progress bar, and fails if the size doesn't match what the
-# server announced.
+# Progress bar, then a check against the size the server announced.
 download() { # <name> <url> <dest>
-  local name="$1" url="$2" dest="$3" total have=0 start=$SECONDS
+  local name url="$2" dest="$3" total have=0 start=$SECONDS
+  name="$(clean "$1")"
   spin_stop
   total="$("${CURL[@]}" --max-time 10 -fsSLI "$url" 2> /dev/null | tr -d '\r' \
     | awk 'tolower($1) == "content-length:" { n = $2 } END { printf "%d", n }' || true)"
-  event "$CYAN" "↓" "${BOLD}$(clean "$name")${RESET}$(awk -v t="$total" 'BEGIN { if (t > 0) printf " · %.1f MB", t / 1e6 }')"
+  if ((total > 0)); then
+    event "$CYAN" "$G_DOWN" "${BOLD}${name}${RESET} ${DIM}${DOT} $(size "$total")"
+  else
+    event "$CYAN" "$G_DOWN" "${BOLD}${name}"
+  fi
+  if [[ -z "$ANIMATE" ]]; then spin_start; fi
   rm -f "$dest"
   "${CURL[@]}" -fsSL "$url" -o "$dest" 2>> "$LOG" &
   DL_PID=$!
   while kill -0 "$DL_PID" 2> /dev/null; do
-    if [[ -n "$FANCY" ]]; then
+    if [[ -n "$ANIMATE" ]]; then
       if [[ -f "$dest" ]]; then have=$(($(wc -c < "$dest"))); fi
-      printf '%s' "${CLR}  $(clean "$name") $(awk -v h="$have" -v t="$total" -v s=$((SECONDS - start)) 'BEGIN {
-        if (t > 0) for (i = 0; i < 24; i++) printf "%s", (i < 24 * h / t ? "━" : "─")
-        rate = h / (s > 0 ? s : 1)
-        printf " %.1f/%s MB · %.1f MB/s", h / 1e6, (t > 0 ? sprintf("%.1f", t / 1e6) : "?"), rate / 1e6
-        if (t > 0 && rate > 0) printf " · eta %ds", (t - h) / rate
-      }')" >&2
+      printf '%s' "${CLR}$(indent)  $(awk -v h="$have" -v t="$total" -v s=$((SECONDS - start)) \
+        -v on="$BAR_ON" -v off="$BAR_OFF" -v dot="$DOT" -v c="$CYAN" -v d="$DIM" -v r="$RESET" 'BEGIN {
+          if (t > 0) {
+            for (i = 0; i < 24; i++) if (i < 24 * h / t) a = a on; else b = b off
+            printf "%s%s%s%s%s%s ", c, a, r, d, b, r
+          }
+          rate = h / (s > 0 ? s : 1)
+          printf "%.1f/%s MB %s%s %.1f MB/s", h / 1e6, (t > 0 ? sprintf("%.1f", t / 1e6) : "?"), d, dot, rate / 1e6
+          if (t > 0 && rate > 0) printf " %s eta %ds", dot, (t - h) / rate
+          printf "%s", r
+        }')" >&2
     fi
     sleep 0.2
   done
-  wait "$DL_PID" || fail "could not download $url" "$(tail -n 1 "$LOG")"
+  wait "$DL_PID" || fail "could not download $url: $(tail -n 1 "$LOG")" "check the connection and run this again"
   DL_PID=""
   have=$(($(wc -c < "$dest")))
   if ((total > 0 && have != total)); then
-    fail "$name is truncated: got $have of $total bytes"
+    fail "$name is truncated: got $have of $total bytes" "run this again"
   fi
+  printf '%s' "$CLR" >&2
   spin_start
 }
 
@@ -280,12 +436,12 @@ patch_compress_autofill() {
   file="$YAZI_CONFIG_DIR/plugins/compress.yazi/main.lua"
 
   if [ ! -f "$file" ]; then
-    skip "main.lua not found, no archive-name autofill"
+    ok_warn "main.lua not found, no archive-name autofill"
     return 0
   fi
 
   if grep -q "value = default_name," "$file"; then
-    ok "already applied"
+    skip "already applied"
     return 0
   fi
 
@@ -370,7 +526,7 @@ patch_compress_autofill() {
     ok "archive name autofills in the dialog"
   else
     rm -f "$tmp"
-    skip "main.lua layout changed, left unpatched, no archive-name autofill"
+    ok_warn "main.lua layout changed, left unpatched, no archive-name autofill"
   fi
 }
 
@@ -406,7 +562,6 @@ resolve_yazi_linux_release() {
   if ubuntu_version="$(detect_ubuntu_version)"; then
     if version_le "$ubuntu_version" "23.10"; then
       asset_suffix="unknown-linux-musl"
-      warn "ubuntu ${ubuntu_version} detected, using the musl build"
     fi
   fi
 
@@ -425,6 +580,7 @@ install_yazi_linux() {
   esac
 
   read -r tag asset <<< "$(resolve_yazi_linux_release "$arch")"
+  if [[ "$asset" == *musl* ]]; then warn "older ubuntu detected, using the musl build"; fi
   archive="${asset}"
   install_dir="${HOME}/.local/bin"
 
@@ -437,7 +593,7 @@ install_yazi_linux() {
   if [[ -x "$install_dir/yazi" && -x "$install_dir/ya" ]]; then
     installed="$(yazi_version "$install_dir/yazi")"
     if [[ -n "$installed" && "v${installed}" == "$tag" ]]; then
-      ok "$(hl "$tag") already installed"
+      skip "$(hl "$tag") already installed"
       return 0
     fi
     warn "yazi ${installed:-unknown} installed, expected $(clean "$tag"), reinstalling"
@@ -522,11 +678,11 @@ apt_install() {
   fi
 }
 
-panel "$CYAN" "yazi setup" "installs yazi, its plugins, flavor and config"
+header "yazi setup" "installs yazi, its plugins, flavor and config"
 
 DETAIL=""
 if [[ "$(uname)" == "Darwin" ]]; then
-  STEP_N=11
+  STEPS=11
   if step "installing yazi and dependencies"; then
     for spec in yazi mediainfo git 'imagemagick:magick|convert' sevenzip:7zz; do
       install_dep "$spec" brew_install
@@ -534,7 +690,7 @@ if [[ "$(uname)" == "Darwin" ]]; then
     ok "${DETAIL:-already installed}"
   fi
 else
-  STEP_N=13
+  STEPS=13
   if step "installing dependencies"; then
     for spec in mediainfo git curl unzip 'imagemagick:magick|convert' '7zip:7zz|7z'; do
       install_dep "$spec" apt_install
@@ -615,7 +771,7 @@ if step "upgrading $BOOKMARKS_PKG"; then
   if quiet ya pkg upgrade "$BOOKMARKS_PKG"; then
     ok "tracking latest main"
   else
-    skip "upgrade failed, keeping the revision pinned in package.toml"
+    ok_warn "upgrade failed, keeping the revision pinned in package.toml"
   fi
 fi
 
@@ -682,5 +838,5 @@ EOF
   ok "${DETAIL:-no shell rc found}"
 fi
 
-saved "$YAZI_CONFIG_DIR"
+finish "saved" "$(path "$YAZI_CONFIG_DIR")"
 note "open a new terminal, or source ~/.zshrc or ~/.bashrc, to use f()"

@@ -5,7 +5,7 @@
 Each tool can be installed independently via `curl | bash`:
 
 To list a script's steps without changing anything, end the command with
-`| bash -s -- --dry-run`.
+`| bash -s -- --dry-run`. Use `--yes` instead to agree to any question it asks.
 
 ### Kitty
 
