@@ -4,7 +4,7 @@ set -euo pipefail
 # ── Logging ──────────────────────────────────────────────────────────────────
 # Same block in every script, so each one still works alone via `curl | bash`.
 # Logs go to stderr. Command output goes to $LOG and is only shown on failure.
-STEP_I=0 STEP="" DRY_RUN="" SPIN_PID="" DL_PID="" ERR_AT="" QUIET_AT="" FAIL_LINES=()
+STEP_I=0 STEP="" DRY_RUN="" SPIN_PID="" DL_PID="" ERR_AT="" QUIET_AT="" QUIET_FROM=1 FAIL_LINES=()
 LOG="$(mktemp)"
 if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; fi
 
@@ -79,6 +79,7 @@ skip() { resolve "$YELLOW" "⚠" "${1:-}"; }
 
 quiet() {
   QUIET_AT="line ${BASH_LINENO[0]}: $*"
+  QUIET_FROM=$(($(wc -l < "$LOG") + 1))
   "$@" >> "$LOG" 2>&1 < /dev/null || return
 }
 fail()  { FAIL_LINES=("$@"); exit 1; }
@@ -113,7 +114,7 @@ on_exit() {
       lines=("$(clean "$ERR_AT") ${DIM}· exit ${status}")
       while IFS= read -r line; do
         lines+=("${DIM}$(clean "$line")")
-      done < <(tail -n 10 "$LOG")
+      done < <(tail -n "+$QUIET_FROM" "$LOG" | tail -n 10)
       lines+=("full log · ${BOLD}${LOG}")
     fi
     panel "$RED" "failed" "${lines[@]}"
@@ -135,7 +136,7 @@ CURL=(curl --connect-timeout 10 --speed-limit 1 --speed-time 30)
 download() { # <name> <url> <dest>
   local name="$1" url="$2" dest="$3" total have=0 start=$SECONDS
   spin_stop
-  total="$("${CURL[@]}" -fsSLI "$url" 2> /dev/null | tr -d '\r' \
+  total="$("${CURL[@]}" --max-time 10 -fsSLI "$url" 2> /dev/null | tr -d '\r' \
     | awk 'tolower($1) == "content-length:" { n = $2 } END { printf "%d", n }' || true)"
   event "$CYAN" "↓" "${BOLD}$(clean "$name")${RESET}$(awk -v t="$total" 'BEGIN { if (t > 0) printf " · %.1f MB", t / 1e6 }')"
   rm -f "$dest"
