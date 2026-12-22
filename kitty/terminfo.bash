@@ -2,12 +2,133 @@
 set -euo pipefail
 
 # ── Logging ──────────────────────────────────────────────────────────────────
-TAG="kitty-terminfo"
-log()         { printf '\033[01;34m[%s]\033[00m %s\n'                       "$TAG" "$*"; }
-log_section() { printf '\n\033[01;34m[%s]\033[00m \033[01m%s\033[00m\n'     "$TAG" "$*"; }
-log_success() { printf '\033[01;34m[%s]\033[00m \033[00;32m%s\033[00m\n'    "$TAG" "$*"; }
-log_warn()    { printf '\033[01;34m[%s]\033[00m \033[00;33m%s\033[00m\n'    "$TAG" "$*"; }
-log_error()   { printf '\033[01;34m[%s]\033[00m \033[00;31m%s\033[00m\n'    "$TAG" "$*"; }
+# Same block in every script, so each one still works alone via `curl | bash`.
+# Logs go to stderr. Command output goes to $LOG and is only shown on failure.
+STEP_I=0 STEP="" DRY_RUN="" SPIN_PID="" DL_PID="" ERR_AT="" QUIET_AT="" FAIL_LINES=()
+LOG="$(mktemp)"
+if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; fi
+
+if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+  FANCY=1 CLR=$'\r\033[K' RESET=$'\033[0m' BOLD=$'\033[1m' DIM=$'\033[2m'
+  RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[36m'
+else
+  FANCY="" CLR="" RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN=""
+fi
+
+# Strips control characters, so versions, paths and command output can't restyle
+# the terminal. hl (cyan) and fn (bold) are for values inside a dimmed detail.
+clean() { printf '%s' "$*" | LC_ALL=C tr -d '\000-\037\177'; }
+hl()    { printf '%s' "${RESET}${CYAN}$(clean "$*")${RESET}${DIM}"; }
+fn()    { printf '%s' "${RESET}${BOLD}$(clean "$*")${RESET}${DIM}"; }
+
+event() { printf '%s\n' "${CLR}$1$2${RESET} $3${RESET}" >&2; }
+warn()  { event "$YELLOW" "⚠" "$1"; }
+note()  { event "$DIM" " " "${DIM}$1"; }
+
+panel() { # <color> <title> <line>...
+  local color="$1" title="$2" line
+  shift 2
+  if [[ -z "$FANCY" ]]; then
+    printf '%s\n' "$title" >&2
+    for line in "$@"; do printf '  %s\n' "$line" >&2; done
+    return 0
+  fi
+  printf '%s\n' "${CLR}${color}╭─ ${BOLD}${title}${RESET}" >&2
+  for line in "$@"; do printf '%s\n' "${color}│${RESET} ${line}${RESET}" >&2; done
+  printf '%s\n' "${color}╰─${RESET}" >&2
+}
+
+spin_start() {
+  [[ -n "$FANCY" ]] || return 0
+  (
+    while kill -0 $$ 2> /dev/null; do
+      for frame in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
+        printf '%s' "${CLR}${BOLD}${CYAN}›${RESET} ${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP} ${CYAN}${frame}${RESET}" >&2
+        sleep 0.1
+      done
+    done
+  ) &
+  SPIN_PID=$!
+}
+
+spin_stop() {
+  [[ -n "$SPIN_PID" ]] || return 0
+  kill "$SPIN_PID" 2> /dev/null || true
+  wait "$SPIN_PID" 2> /dev/null || true
+  SPIN_PID=""
+  printf '%s' "$CLR" >&2
+}
+
+# Usage: if step "text"; then ...; ok "detail"; fi
+# In a dry run it logs the step and returns 1, so the body is skipped.
+step() {
+  STEP_I=$((STEP_I + 1)) STEP="$1"
+  if [[ -n "$DRY_RUN" ]]; then
+    ok "dry run"
+    return 1
+  fi
+  spin_start
+}
+
+resolve() { # <color> <glyph> [detail]
+  spin_stop
+  event "$1" "$2" "${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP}${3:+ ${DIM}· $3}"
+}
+ok()   { resolve "$GREEN" "✓" "${1:-}"; }
+skip() { resolve "$YELLOW" "⚠" "${1:-}"; }
+
+quiet() {
+  QUIET_AT="line ${BASH_LINENO[0]}: $*"
+  "$@" >> "$LOG" 2>&1 < /dev/null || return
+}
+fail()  { FAIL_LINES=("$@"); exit 1; }
+
+saved() { # <path>...
+  local path lines=()
+  if [[ -n "$DRY_RUN" ]]; then
+    panel "$GREEN" "dry run" "nothing was changed"
+    return 0
+  fi
+  for path in "$@"; do
+    [[ -e "$path" ]] || continue
+    lines+=("${BOLD}$(clean "$path")${RESET} ${DIM}· $(du -sh "$path" | awk '{print $1}')")
+  done
+  panel "$GREEN" "saved" "${lines[@]}"
+}
+
+on_exit() {
+  local status=$? line lines=()
+  set +e
+  if [[ -n "$DL_PID" ]]; then kill "$DL_PID" 2> /dev/null; fi
+  spin_stop
+  if ((status == 130)); then
+    warn "interrupted"
+  elif ((status != 0)); then
+    if [[ -n "$STEP" ]]; then resolve "$RED" "✗"; fi
+    if ((${#FAIL_LINES[@]})); then
+      for line in "${FAIL_LINES[@]}"; do lines+=("$(clean "$line")"); done
+    else
+      # A failed quiet is trapped as its own `return`; show what it was running.
+      if [[ "$ERR_AT" == *": return" ]]; then ERR_AT="$QUIET_AT"; fi
+      lines=("$(clean "$ERR_AT") ${DIM}· exit ${status}")
+      while IFS= read -r line; do
+        lines+=("${DIM}$(clean "$line")")
+      done < <(tail -n 10 "$LOG")
+      lines+=("full log · ${BOLD}${LOG}")
+    fi
+    panel "$RED" "failed" "${lines[@]}"
+    if ((${#FAIL_LINES[@]})); then rm -f "$LOG"; fi
+    exit 1
+  fi
+  rm -f "$LOG"
+}
+set -E
+trap 'ERR_AT="line $LINENO: $BASH_COMMAND"' ERR
+trap 'exit 130' INT
+trap on_exit EXIT
+
+# Gives up on a server that doesn't answer in 10s or sends nothing for 30s.
+CURL=(curl --connect-timeout 10 --speed-limit 1 --speed-time 30)
 
 TERM_NAME="xterm-kitty"
 TERMINFO_SRC_URL="https://raw.githubusercontent.com/kovidgoyal/kitty/master/terminfo/kitty.terminfo"
@@ -34,34 +155,29 @@ sudo_prefix() {
 # Works on any host with ncurses' tic and no sudo: compiles kitty's terminfo
 # description into ~/.terminfo, which ncurses searches before the system database.
 install_from_source() {
-  local tmp_dir tic_out
+  local tmp_dir
 
   if ! command -v tic &> /dev/null; then
-    log_error "tic not found — install ncurses (apt: ncurses-bin) and re-run"
-    return 1
+    fail "tic not found, install ncurses (apt: ncurses-bin) and re-run"
   fi
 
   tmp_dir="$(mktemp -d)"
 
-  log "Downloading terminfo description from kitty upstream"
-  if ! curl -fsSL "$TERMINFO_SRC_URL" -o "$tmp_dir/kitty.terminfo"; then
-    log_error "Failed to download $TERMINFO_SRC_URL"
+  if ! quiet "${CURL[@]}" -fsSL "$TERMINFO_SRC_URL" -o "$tmp_dir/kitty.terminfo"; then
     rm -rf "$tmp_dir"
-    return 1
+    fail "could not download $TERMINFO_SRC_URL" "$(tail -n 1 "$LOG")"
   fi
 
   mkdir -p "$USER_TERMINFO_DIR"
   # tic warns about the description field on older ncurses; only surface its
   # output when the compile actually fails.
-  if ! tic_out="$(tic -x -o "$USER_TERMINFO_DIR" "$tmp_dir/kitty.terminfo" 2>&1)"; then
-    log_error "tic failed to compile the terminfo description"
-    printf '%s\n' "$tic_out" >&2
+  if ! quiet tic -x -o "$USER_TERMINFO_DIR" "$tmp_dir/kitty.terminfo"; then
     rm -rf "$tmp_dir"
-    return 1
+    fail "tic failed to compile the terminfo description" "$(tail -n 1 "$LOG")"
   fi
 
   rm -rf "$tmp_dir"
-  log_success "Compiled $TERM_NAME into $USER_TERMINFO_DIR"
+  ok "compiled into $(fn "$USER_TERMINFO_DIR")"
 }
 
 # The kitty.app bundle ships a pre-compiled terminfo tree, so a local install can
@@ -107,14 +223,14 @@ install_from_kitty_app() {
   for candidate in "$bundle_terminfo"/*/; do
     [[ -d "$candidate" ]] && cp -R "${candidate%/}" "$USER_TERMINFO_DIR/"
   done
-  log_success "Copied terminfo from $bundle_terminfo to $USER_TERMINFO_DIR"
+  ok "copied from $(fn "$bundle_terminfo")"
 }
 
 install_macos() {
   if install_from_kitty_app; then
     return 0
   fi
-  log_warn "kitty.app terminfo not found, falling back to upstream description"
+  warn "kitty.app terminfo not found, using the upstream description"
   install_from_source
 }
 
@@ -126,60 +242,63 @@ install_linux() {
   fi
 
   if ! command -v apt-get &> /dev/null; then
-    log_warn "apt-get not found, falling back to a user-local install"
+    warn "apt-get not found, falling back to a user-local install"
     install_from_source
     return
   fi
 
   if ! sudo_cmd="$(sudo_prefix)"; then
-    log_warn "No passwordless sudo, falling back to a user-local install"
+    warn "no passwordless sudo, falling back to a user-local install"
     install_from_source
     return
   fi
 
-  log "Installing kitty-terminfo via apt"
   # NEEDRESTART_* suppress needrestart's full-screen "which services should be
   # restarted?" dialog, which -y does not answer.
-  if $sudo_cmd env DEBIAN_FRONTEND=noninteractive \
-                   NEEDRESTART_MODE=a \
-                   NEEDRESTART_SUSPEND=1 \
+  if quiet $sudo_cmd env DEBIAN_FRONTEND=noninteractive \
+                         NEEDRESTART_MODE=a \
+                         NEEDRESTART_SUSPEND=1 \
        apt-get install -y kitty-terminfo; then
-    log_success "kitty-terminfo installed system-wide"
+    ok "kitty-terminfo installed system-wide via apt"
     return
   fi
 
-  log_warn "apt install failed, falling back to a user-local install"
+  warn "apt install failed, falling back to a user-local install"
   install_from_source
 }
 
-log_section "Installing $TERM_NAME terminfo"
+STEP_N=3
+panel "$CYAN" "kitty terminfo setup" "installs the $TERM_NAME terminfo entry"
 
-if has_terminfo; then
-  log_success "$TERM_NAME terminfo already present, nothing to do"
-  exit 0
+if step "checking for $TERM_NAME"; then
+  if has_terminfo; then
+    ok "already present, nothing to do"
+    exit 0
+  fi
+  ok "not installed"
 fi
 
-if [[ "$(uname)" == "Darwin" ]]; then
-  install_macos
-else
-  install_linux
+if step "installing terminfo"; then
+  if [[ "$(uname)" == "Darwin" ]]; then
+    install_macos
+  else
+    install_linux
+  fi
 fi
 
-log_section "Verifying"
-if ! has_terminfo; then
-  log_error "$TERM_NAME still does not resolve"
-  log_warn "As a last resort, run this from the kitty client machine:"
-  log "  infocmp -a $TERM_NAME | ssh <host> 'tic -x -o ~/.terminfo /dev/stdin'"
-  exit 1
-fi
-log_success "infocmp $TERM_NAME resolves"
-
-colors="$(TERM=$TERM_NAME tput colors 2>/dev/null || true)"
-if [[ "$colors" == "256" ]]; then
-  log_success "TERM=$TERM_NAME tput colors → 256"
-else
-  log_warn "TERM=$TERM_NAME tput colors → ${colors:-<no output>} (expected 256)"
+if step "verifying terminfo"; then
+  if ! has_terminfo; then
+    fail "$TERM_NAME still does not resolve" \
+      "as a last resort, run this from the kitty client machine:" \
+      "  infocmp -a $TERM_NAME | ssh <host> 'tic -x -o ~/.terminfo /dev/stdin'"
+  fi
+  colors="$(TERM=$TERM_NAME tput colors 2>/dev/null || true)"
+  if [[ "$colors" == "256" ]]; then
+    ok "256 colors"
+  else
+    skip "resolves, but tput colors gives $(hl "${colors:-no output}"), expected 256"
+  fi
 fi
 
-log_section "Terminfo setup complete"
-log "Takes effect immediately — no re-login needed"
+if [[ -n "$DRY_RUN" || -d "$USER_TERMINFO_DIR" ]]; then saved "$USER_TERMINFO_DIR"; fi
+note "takes effect immediately, no re-login needed"

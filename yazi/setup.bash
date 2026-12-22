@@ -2,12 +2,165 @@
 set -euo pipefail
 
 # ── Logging ──────────────────────────────────────────────────────────────────
-TAG="yazi"
-log()         { printf '\033[01;34m[%s]\033[00m %s\n'                       "$TAG" "$*"; }
-log_section() { printf '\n\033[01;34m[%s]\033[00m \033[01m%s\033[00m\n'     "$TAG" "$*"; }
-log_success() { printf '\033[01;34m[%s]\033[00m \033[00;32m%s\033[00m\n'    "$TAG" "$*"; }
-log_warn()    { printf '\033[01;34m[%s]\033[00m \033[00;33m%s\033[00m\n'    "$TAG" "$*"; }
-log_error()   { printf '\033[01;34m[%s]\033[00m \033[00;31m%s\033[00m\n'    "$TAG" "$*"; }
+# Same block in every script, so each one still works alone via `curl | bash`.
+# Logs go to stderr. Command output goes to $LOG and is only shown on failure.
+STEP_I=0 STEP="" DRY_RUN="" SPIN_PID="" DL_PID="" ERR_AT="" QUIET_AT="" FAIL_LINES=()
+LOG="$(mktemp)"
+if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; fi
+
+if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+  FANCY=1 CLR=$'\r\033[K' RESET=$'\033[0m' BOLD=$'\033[1m' DIM=$'\033[2m'
+  RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[36m'
+else
+  FANCY="" CLR="" RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN=""
+fi
+
+# Strips control characters, so versions, paths and command output can't restyle
+# the terminal. hl (cyan) and fn (bold) are for values inside a dimmed detail.
+clean() { printf '%s' "$*" | LC_ALL=C tr -d '\000-\037\177'; }
+hl()    { printf '%s' "${RESET}${CYAN}$(clean "$*")${RESET}${DIM}"; }
+fn()    { printf '%s' "${RESET}${BOLD}$(clean "$*")${RESET}${DIM}"; }
+
+event() { printf '%s\n' "${CLR}$1$2${RESET} $3${RESET}" >&2; }
+warn()  { event "$YELLOW" "⚠" "$1"; }
+note()  { event "$DIM" " " "${DIM}$1"; }
+
+panel() { # <color> <title> <line>...
+  local color="$1" title="$2" line
+  shift 2
+  if [[ -z "$FANCY" ]]; then
+    printf '%s\n' "$title" >&2
+    for line in "$@"; do printf '  %s\n' "$line" >&2; done
+    return 0
+  fi
+  printf '%s\n' "${CLR}${color}╭─ ${BOLD}${title}${RESET}" >&2
+  for line in "$@"; do printf '%s\n' "${color}│${RESET} ${line}${RESET}" >&2; done
+  printf '%s\n' "${color}╰─${RESET}" >&2
+}
+
+spin_start() {
+  [[ -n "$FANCY" ]] || return 0
+  (
+    while kill -0 $$ 2> /dev/null; do
+      for frame in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
+        printf '%s' "${CLR}${BOLD}${CYAN}›${RESET} ${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP} ${CYAN}${frame}${RESET}" >&2
+        sleep 0.1
+      done
+    done
+  ) &
+  SPIN_PID=$!
+}
+
+spin_stop() {
+  [[ -n "$SPIN_PID" ]] || return 0
+  kill "$SPIN_PID" 2> /dev/null || true
+  wait "$SPIN_PID" 2> /dev/null || true
+  SPIN_PID=""
+  printf '%s' "$CLR" >&2
+}
+
+# Usage: if step "text"; then ...; ok "detail"; fi
+# In a dry run it logs the step and returns 1, so the body is skipped.
+step() {
+  STEP_I=$((STEP_I + 1)) STEP="$1"
+  if [[ -n "$DRY_RUN" ]]; then
+    ok "dry run"
+    return 1
+  fi
+  spin_start
+}
+
+resolve() { # <color> <glyph> [detail]
+  spin_stop
+  event "$1" "$2" "${DIM}${STEP_I}/${STEP_N}${RESET} ${STEP}${3:+ ${DIM}· $3}"
+}
+ok()   { resolve "$GREEN" "✓" "${1:-}"; }
+skip() { resolve "$YELLOW" "⚠" "${1:-}"; }
+
+quiet() {
+  QUIET_AT="line ${BASH_LINENO[0]}: $*"
+  "$@" >> "$LOG" 2>&1 < /dev/null || return
+}
+fail()  { FAIL_LINES=("$@"); exit 1; }
+
+saved() { # <path>...
+  local path lines=()
+  if [[ -n "$DRY_RUN" ]]; then
+    panel "$GREEN" "dry run" "nothing was changed"
+    return 0
+  fi
+  for path in "$@"; do
+    [[ -e "$path" ]] || continue
+    lines+=("${BOLD}$(clean "$path")${RESET} ${DIM}· $(du -sh "$path" | awk '{print $1}')")
+  done
+  panel "$GREEN" "saved" "${lines[@]}"
+}
+
+on_exit() {
+  local status=$? line lines=()
+  set +e
+  if [[ -n "$DL_PID" ]]; then kill "$DL_PID" 2> /dev/null; fi
+  spin_stop
+  if ((status == 130)); then
+    warn "interrupted"
+  elif ((status != 0)); then
+    if [[ -n "$STEP" ]]; then resolve "$RED" "✗"; fi
+    if ((${#FAIL_LINES[@]})); then
+      for line in "${FAIL_LINES[@]}"; do lines+=("$(clean "$line")"); done
+    else
+      # A failed quiet is trapped as its own `return`; show what it was running.
+      if [[ "$ERR_AT" == *": return" ]]; then ERR_AT="$QUIET_AT"; fi
+      lines=("$(clean "$ERR_AT") ${DIM}· exit ${status}")
+      while IFS= read -r line; do
+        lines+=("${DIM}$(clean "$line")")
+      done < <(tail -n 10 "$LOG")
+      lines+=("full log · ${BOLD}${LOG}")
+    fi
+    panel "$RED" "failed" "${lines[@]}"
+    if ((${#FAIL_LINES[@]})); then rm -f "$LOG"; fi
+    exit 1
+  fi
+  rm -f "$LOG"
+}
+set -E
+trap 'ERR_AT="line $LINENO: $BASH_COMMAND"' ERR
+trap 'exit 130' INT
+trap on_exit EXIT
+
+# Gives up on a server that doesn't answer in 10s or sends nothing for 30s.
+CURL=(curl --connect-timeout 10 --speed-limit 1 --speed-time 30)
+
+# Downloads with a progress bar, and fails if the size doesn't match what the
+# server announced.
+download() { # <name> <url> <dest>
+  local name="$1" url="$2" dest="$3" total have=0 start=$SECONDS
+  spin_stop
+  total="$("${CURL[@]}" -fsSLI "$url" 2> /dev/null | tr -d '\r' \
+    | awk 'tolower($1) == "content-length:" { n = $2 } END { printf "%d", n }' || true)"
+  event "$CYAN" "↓" "${BOLD}$(clean "$name")${RESET}$(awk -v t="$total" 'BEGIN { if (t > 0) printf " · %.1f MB", t / 1e6 }')"
+  rm -f "$dest"
+  "${CURL[@]}" -fsSL "$url" -o "$dest" 2>> "$LOG" &
+  DL_PID=$!
+  while kill -0 "$DL_PID" 2> /dev/null; do
+    if [[ -n "$FANCY" ]]; then
+      if [[ -f "$dest" ]]; then have=$(($(wc -c < "$dest"))); fi
+      printf '%s' "${CLR}  $(clean "$name") $(awk -v h="$have" -v t="$total" -v s=$((SECONDS - start)) 'BEGIN {
+        if (t > 0) for (i = 0; i < 24; i++) printf "%s", (i < 24 * h / t ? "━" : "─")
+        rate = h / (s > 0 ? s : 1)
+        printf " %.1f/%s MB · %.1f MB/s", h / 1e6, (t > 0 ? sprintf("%.1f", t / 1e6) : "?"), rate / 1e6
+        if (t > 0 && rate > 0) printf " · eta %ds", (t - h) / rate
+      }')" >&2
+    fi
+    sleep 0.2
+  done
+  wait "$DL_PID" || fail "could not download $url" "$(tail -n 1 "$LOG")"
+  DL_PID=""
+  have=$(($(wc -c < "$dest")))
+  if ((total > 0 && have != total)); then
+    fail "$name is truncated: got $have of $total bytes"
+  fi
+  spin_start
+}
 
 YAZI_GITHUB_REPO="sxyazi/yazi"
 YAZI_UBUNTU_FALLBACK_VERSION="v26.1.22"
@@ -19,8 +172,7 @@ DOTFILES_RAW="https://raw.githubusercontent.com/sidhantunnithan/dotfiles/main"
 require_cmd() {
   local cmd="$1"
   if ! command -v "$cmd" &> /dev/null; then
-    log_error "Missing required command: $cmd" >&2
-    exit 1
+    fail "missing required command: $cmd"
   fi
 }
 
@@ -35,7 +187,7 @@ install_ya_pkg() {
     return 0
   fi
 
-  echo "$out" >&2
+  echo "$out" >> "$LOG"
   return 1
 }
 
@@ -97,18 +249,16 @@ install_compress_plugin() {
 
   if [[ -z "$version" ]] || version_le "$COMPRESS_MIN_YAZI_VERSION" "$version"; then
     install_ya_pkg KKV9/compress
-    log_success "Installed plugin: KKV9/compress"
     return 0
   fi
 
   target="$YAZI_CONFIG_DIR/plugins/compress.yazi"
-  log_warn "Yazi $version predates $COMPRESS_MIN_YAZI_VERSION, pinning compress.yazi to ${COMPRESS_LEGACY_REV:0:7}"
+  warn "yazi $version predates $COMPRESS_MIN_YAZI_VERSION, pinning compress.yazi to ${COMPRESS_LEGACY_REV:0:7}"
   drop_package_dep "$YAZI_CONFIG_DIR/package.toml" "KKV9/compress"
   rm -rf "$target"
-  git clone -q https://github.com/KKV9/compress.yazi "$target"
-  git -C "$target" checkout -q "$COMPRESS_LEGACY_REV"
+  quiet git clone -q https://github.com/KKV9/compress.yazi "$target"
+  quiet git -C "$target" checkout -q "$COMPRESS_LEGACY_REV"
   rm -rf "$target/.git"
-  log_success "Installed plugin: KKV9/compress (legacy pin)"
 }
 
 # Upstream compress.yazi opens its "Create archive:" box empty: it computes a
@@ -127,12 +277,12 @@ patch_compress_autofill() {
   file="$YAZI_CONFIG_DIR/plugins/compress.yazi/main.lua"
 
   if [ ! -f "$file" ]; then
-    log_warn "compress.yazi/main.lua not found, skipping autofill patch"
+    skip "main.lua not found, no archive-name autofill"
     return 0
   fi
 
   if grep -q "value = default_name," "$file"; then
-    log_success "Archive-name autofill already applied"
+    ok "already applied"
     return 0
   fi
 
@@ -212,12 +362,12 @@ patch_compress_autofill() {
     { print }
 
     END { if (hits != 8) { printf "anchors matched: %d of 8\n", hits > "/dev/stderr"; exit 1 } }
-  ' "$file" > "$tmp"; then
+  ' "$file" > "$tmp" 2>> "$LOG"; then
     mv "$tmp" "$file"
-    log_success "Patched compress.yazi: archive name autofills in the dialog"
+    ok "archive name autofills in the dialog"
   else
     rm -f "$tmp"
-    log_warn "compress.yazi/main.lua does not match the expected layout, leaving it unpatched (no archive-name autofill)"
+    skip "main.lua layout changed, left unpatched, no archive-name autofill"
   fi
 }
 
@@ -235,7 +385,7 @@ detect_ubuntu_version() {
 }
 
 fetch_latest_yazi_tag() {
-  curl -fsSL "https://api.github.com/repos/${YAZI_GITHUB_REPO}/releases/latest" |
+  "${CURL[@]}" -fsSL "https://api.github.com/repos/${YAZI_GITHUB_REPO}/releases/latest" |
     sed -n 's/.*"tag_name": "\(v[^"]*\)".*/\1/p' |
     head -n 1
 }
@@ -253,7 +403,7 @@ resolve_yazi_linux_release() {
   if ubuntu_version="$(detect_ubuntu_version)"; then
     if version_le "$ubuntu_version" "23.10"; then
       asset_suffix="unknown-linux-musl"
-      log_warn "Ubuntu ${ubuntu_version} detected, using Yazi ${tag} musl build" >&2
+      warn "ubuntu ${ubuntu_version} detected, using the musl build"
     fi
   fi
 
@@ -267,16 +417,13 @@ install_yazi_linux() {
     aarch64|arm64) arch="aarch64" ;;
     x86_64) arch="x86_64" ;;
     *)
-      log_error "Unsupported architecture: $(uname -m)" >&2
-      exit 1
+      fail "unsupported architecture: $(uname -m)"
       ;;
   esac
 
   read -r tag asset <<< "$(resolve_yazi_linux_release "$arch")"
   archive="${asset}"
   install_dir="${HOME}/.local/bin"
-
-  log_section "Installing Yazi binaries"
 
   # Both binaries come out of the same archive, so a missing `ya` means the
   # install is incomplete no matter what `yazi --version` reports. The probe
@@ -287,17 +434,17 @@ install_yazi_linux() {
   if [[ -x "$install_dir/yazi" && -x "$install_dir/ya" ]]; then
     installed="$(yazi_version "$install_dir/yazi")"
     if [[ -n "$installed" && "v${installed}" == "$tag" ]]; then
-      log_success "Yazi ${tag} already installed in ${install_dir}"
+      ok "$(hl "$tag") already installed"
       return 0
     fi
-    log_warn "Yazi ${installed:-unknown} installed, expected ${tag}, reinstalling"
+    warn "yazi ${installed:-unknown} installed, expected $(clean "$tag"), reinstalling"
   fi
 
   tmp_dir="$(mktemp -d)"
   mkdir -p "$install_dir"
   rm -f "$install_dir/yazi" "$install_dir/ya"
-  curl -fsSL "https://github.com/${YAZI_GITHUB_REPO}/releases/download/${tag}/${archive}" -o "$tmp_dir/$archive"
-  unzip -q "$tmp_dir/$archive" -d "$tmp_dir"
+  download "$archive" "https://github.com/${YAZI_GITHUB_REPO}/releases/download/${tag}/${archive}" "$tmp_dir/$archive"
+  quiet unzip -q "$tmp_dir/$archive" -d "$tmp_dir"
   source_dir="$tmp_dir/${archive%.zip}"
   install -m 0755 "$source_dir/yazi" "$install_dir/yazi"
   install -m 0755 "$source_dir/ya" "$install_dir/ya"
@@ -307,14 +454,14 @@ install_yazi_linux() {
   XDG_CONFIG_HOME="$tmp_dir/xdg" "$install_dir/yazi" --version >/dev/null
   "$install_dir/ya" --version >/dev/null
   rm -rf "$tmp_dir"
-  log_success "Installed Yazi ${tag} to ${install_dir}"
+  ok "$(hl "$tag") in $(fn "$install_dir")"
 }
 
 copy_managed_file() {
   local rel_path="$1"
   local destination="$2"
 
-  curl -fsSL "$DOTFILES_RAW/yazi/${rel_path}" -o "$destination"
+  quiet "${CURL[@]}" -fsSL "$DOTFILES_RAW/yazi/${rel_path}" -o "$destination"
 }
 
 # Dependencies are listed as "package[:binary]" because a package name does not
@@ -332,26 +479,33 @@ install_dep() {
   IFS='|' read -ra bins <<< "$bins"
   for bin in "${bins[@]}"; do
     if command -v "$bin" &> /dev/null; then
-      log_success "$pkg already installed"
       return 0
     fi
   done
 
-  log_warn "$pkg not found, installing..."
   "$installer" "$pkg"
-  log_success "$pkg installed"
+  DETAIL+="${DETAIL:+, }$(hl "$pkg")"
 }
 
-brew_install() { brew install "$1"; }
+brew_install() { quiet brew install "$1"; }
+
+# Asks for the password up front, so the prompt isn't drawn over by the spinner.
+sudo_ready() {
+  if sudo -n true 2> /dev/null; then return 0; fi
+  spin_stop
+  sudo true
+  spin_start
+}
 
 # apt on its own still stops for debconf and for needrestart's full-screen
 # "which services should be restarted?" dialog, neither of which -y answers.
 # NEEDRESTART_MODE=a restarts affected services silently; NEEDRESTART_SUSPEND
 # covers older needrestart releases that ignore it.
 apt_noninteractive() {
-  sudo env DEBIAN_FRONTEND=noninteractive \
-           NEEDRESTART_MODE=a \
-           NEEDRESTART_SUSPEND=1 \
+  sudo_ready
+  quiet sudo env DEBIAN_FRONTEND=noninteractive \
+                 NEEDRESTART_MODE=a \
+                 NEEDRESTART_SUSPEND=1 \
     apt-get -y -o Dpkg::Options::=--force-confold "$@"
 }
 
@@ -365,71 +519,88 @@ apt_install() {
   fi
 }
 
-log_section "Installing Yazi and dependencies"
+panel "$CYAN" "yazi setup" "installs yazi, its plugins, flavor and config"
+
+DETAIL=""
 if [[ "$(uname)" == "Darwin" ]]; then
-  for spec in yazi mediainfo git 'imagemagick:magick|convert' sevenzip:7zz; do
-    install_dep "$spec" brew_install
-  done
+  STEP_N=11
+  if step "installing yazi and dependencies"; then
+    for spec in yazi mediainfo git 'imagemagick:magick|convert' sevenzip:7zz; do
+      install_dep "$spec" brew_install
+    done
+    ok "${DETAIL:-already installed}"
+  fi
 else
-  for spec in mediainfo git curl unzip 'imagemagick:magick|convert' '7zip:7zz|7z'; do
-    install_dep "$spec" apt_install
-  done
-  install_yazi_linux
+  STEP_N=13
+  if step "installing dependencies"; then
+    for spec in mediainfo git curl unzip 'imagemagick:magick|convert' '7zip:7zz|7z'; do
+      install_dep "$spec" apt_install
+    done
+    ok "${DETAIL:-already installed}"
+  fi
+  if step "installing yazi"; then
+    install_yazi_linux
+  fi
 fi
 
-log_section "Configuring Yazi"
 YAZI_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/yazi"
-mkdir -p "$YAZI_CONFIG_DIR/plugins" "$YAZI_CONFIG_DIR/flavors"
+if step "fetching yazi config"; then
+  mkdir -p "$YAZI_CONFIG_DIR/plugins" "$YAZI_CONFIG_DIR/flavors"
 
-for file in yazi.toml keymap.toml theme.toml package.toml init.lua; do
-  copy_managed_file "$file" "$YAZI_CONFIG_DIR/$file"
-  log_success "Installed $file"
-done
+  for file in yazi.toml keymap.toml theme.toml package.toml init.lua; do
+    copy_managed_file "$file" "$YAZI_CONFIG_DIR/$file"
+  done
+  ok "5 files"
+fi
 
 # Only genuinely local plugins belong here. Anything listed in package.toml is
 # deployed by `ya pkg install`, which aborts if it finds a directory it did not
 # write itself.
-for plugin in smart-enter mediainfo; do
-  mkdir -p "$YAZI_CONFIG_DIR/plugins/$plugin.yazi"
-  copy_managed_file "plugins/$plugin.yazi/main.lua" "$YAZI_CONFIG_DIR/plugins/$plugin.yazi/main.lua"
-  log_success "Installed local plugin: $plugin"
-done
-log_success "Yazi config files installed"
+if step "fetching local plugins"; then
+  for plugin in smart-enter mediainfo; do
+    mkdir -p "$YAZI_CONFIG_DIR/plugins/$plugin.yazi"
+    copy_managed_file "plugins/$plugin.yazi/main.lua" "$YAZI_CONFIG_DIR/plugins/$plugin.yazi/main.lua"
+  done
+  ok "smart-enter, mediainfo"
+fi
 
-log_section "Resetting managed Yazi assets"
-# Every ya pkg-managed asset is cleared so `ya pkg install` always redeploys it
-# from scratch; this also repairs installs left inconsistent by earlier runs.
-rm -rf \
-  "$YAZI_CONFIG_DIR/plugins/bookmarks.yazi" \
-  "$YAZI_CONFIG_DIR/plugins/compress.yazi" \
-  "$YAZI_CONFIG_DIR/plugins/full-border.yazi" \
-  "$YAZI_CONFIG_DIR/plugins/zoom.yazi" \
-  "$YAZI_CONFIG_DIR/flavors/catppuccin-mocha.yazi"
-log_success "Cleared managed plugin/flavor directories"
+if step "clearing managed plugins and cache"; then
+  # Every ya pkg-managed asset is cleared so `ya pkg install` always redeploys it
+  # from scratch; this also repairs installs left inconsistent by earlier runs.
+  rm -rf \
+    "$YAZI_CONFIG_DIR/plugins/bookmarks.yazi" \
+    "$YAZI_CONFIG_DIR/plugins/compress.yazi" \
+    "$YAZI_CONFIG_DIR/plugins/full-border.yazi" \
+    "$YAZI_CONFIG_DIR/plugins/zoom.yazi" \
+    "$YAZI_CONFIG_DIR/flavors/catppuccin-mocha.yazi"
 
-# ya pkg reuses the git clones it keeps in its cache, so a clone made by an
-# older ya can break a newer one. Older clones checked out real
-# symlinks (yazi-rs/plugins' LICENSE -> ../LICENSE), while newer ya reads a
-# symlink as a git blob holding the target path. It then takes the whole
-# license text as a path and fails with "failed to resolve Git symlink target
-# ... File name too long". The cache is only a download cache, so it is
-# cleared every run and ya re-clones what it needs.
-rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/yazi/packages"
-log_success "Cleared ya pkg cache"
+  # ya pkg reuses the git clones it keeps in its cache, so a clone made by an
+  # older ya can break a newer one. Older clones checked out real
+  # symlinks (yazi-rs/plugins' LICENSE -> ../LICENSE), while newer ya reads a
+  # symlink as a git blob holding the target path. It then takes the whole
+  # license text as a path and fails with "failed to resolve Git symlink target
+  # ... File name too long". The cache is only a download cache, so it is
+  # cleared every run and ya re-clones what it needs.
+  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/yazi/packages"
+  ok
+fi
 
-log_section "Installing Yazi plugins"
-require_cmd ya
-install_ya_pkg "$BOOKMARKS_PKG"
-log_success "Installed plugin: $BOOKMARKS_PKG"
-install_compress_plugin
+if step "installing plugins"; then
+  require_cmd ya
+  install_ya_pkg "$BOOKMARKS_PKG"
+  install_compress_plugin
+  ok "$BOOKMARKS_PKG, KKV9/compress"
+fi
 
-log_section "Installing Yazi flavor"
-install_ya_pkg yazi-rs/flavors:catppuccin-mocha
-log_success "Installed flavor: catppuccin-mocha"
+if step "installing flavor"; then
+  install_ya_pkg yazi-rs/flavors:catppuccin-mocha
+  ok "catppuccin-mocha"
+fi
 
-log_section "Syncing Yazi packages"
-ya pkg install
-log_success "Yazi packages synced"
+if step "syncing yazi packages"; then
+  quiet ya pkg install
+  ok
+fi
 
 # bookmarks.yazi is our own fork, so it tracks main rather than the revision
 # pinned in package.toml. `ya pkg upgrade` re-resolves to the latest commit and
@@ -437,59 +608,62 @@ log_success "Yazi packages synced"
 # ref/branch syntax of its own. Non-fatal: `ya pkg install` above already
 # deployed the pinned revision, which is a fine fallback when GitHub is
 # unreachable.
-if ya pkg upgrade "$BOOKMARKS_PKG"; then
-  log_success "Tracking latest main: $BOOKMARKS_PKG"
-else
-  log_warn "Could not upgrade $BOOKMARKS_PKG, keeping the revision pinned in package.toml"
-fi
-
-log_section "Patching compress.yazi"
-patch_compress_autofill
-
-if [ ! -f "$YAZI_CONFIG_DIR/flavors/catppuccin-mocha.yazi/flavor.toml" ]; then
-  log_warn "Flavor file still missing after install: $YAZI_CONFIG_DIR/flavors/catppuccin-mocha.yazi/flavor.toml"
-  exit 1
-fi
-
-for plugin in bookmarks compress; do
-  if [ ! -f "$YAZI_CONFIG_DIR/plugins/$plugin.yazi/main.lua" ]; then
-    log_warn "Plugin file still missing after install: $YAZI_CONFIG_DIR/plugins/$plugin.yazi/main.lua"
-    exit 1
+if step "upgrading $BOOKMARKS_PKG"; then
+  if quiet ya pkg upgrade "$BOOKMARKS_PKG"; then
+    ok "tracking latest main"
+  else
+    skip "upgrade failed, keeping the revision pinned in package.toml"
   fi
-done
+fi
 
-log_section "Setting up f() yazi wrapper"
+if step "patching compress.yazi"; then
+  patch_compress_autofill
+fi
+
+if step "verifying plugins and flavor"; then
+  for file in flavors/catppuccin-mocha.yazi/flavor.toml plugins/{bookmarks,compress}.yazi/main.lua; do
+    if [ ! -f "$YAZI_CONFIG_DIR/$file" ]; then
+      fail "still missing after install: $YAZI_CONFIG_DIR/$file"
+    fi
+  done
+  ok
+fi
+
 RC_FILES=(~/.bashrc ~/.zshrc)
 
 if [[ "$(uname)" != "Darwin" ]]; then
-  for rc in "${RC_FILES[@]}"; do
-    if [ -f "$rc" ]; then
-      if grep -q "^export TERM=" "$rc"; then
-        sed -i 's/^export TERM=.*/export TERM=xterm-kitty/' "$rc"
-        log_success "Updated TERM=xterm-kitty in $rc"
-      else
-        echo $'\nexport TERM=xterm-kitty' >> "$rc"
-        log_success "Set TERM=xterm-kitty in $rc"
+  if step "setting TERM=xterm-kitty"; then
+    DETAIL=""
+    for rc in "${RC_FILES[@]}"; do
+      if [ -f "$rc" ]; then
+        if grep -q "^export TERM=" "$rc"; then
+          sed -i 's/^export TERM=.*/export TERM=xterm-kitty/' "$rc"
+        else
+          echo $'\nexport TERM=xterm-kitty' >> "$rc"
+        fi
+        DETAIL+="${DETAIL:+, }$(fn "$rc")"
       fi
-    fi
-  done
+    done
+    ok "${DETAIL:-no shell rc found}"
+  fi
 fi
 
-for rc in "${RC_FILES[@]}"; do
-  if [ -f "$rc" ]; then
-    if grep -q "^function f()" "$rc"; then
-      tmp_rc="$(mktemp)"
-      awk '
-        BEGIN { in_f = 0 }
-        /^function f\(\) \{$/ { in_f = 1; next }
-        in_f == 1 && /^\}$/ { in_f = 0; next }
-        in_f == 0 { print }
-      ' "$rc" > "$tmp_rc"
-      mv "$tmp_rc" "$rc"
-      log_success "Updated existing f() function in $rc"
-    fi
+if step "setting f() yazi wrapper"; then
+  DETAIL=""
+  for rc in "${RC_FILES[@]}"; do
+    if [ -f "$rc" ]; then
+      if grep -q "^function f()" "$rc"; then
+        tmp_rc="$(mktemp)"
+        awk '
+          BEGIN { in_f = 0 }
+          /^function f\(\) \{$/ { in_f = 1; next }
+          in_f == 1 && /^\}$/ { in_f = 0; next }
+          in_f == 0 { print }
+        ' "$rc" > "$tmp_rc"
+        mv "$tmp_rc" "$rc"
+      fi
 
-    cat >> "$rc" << 'EOF'
+      cat >> "$rc" << 'EOF'
 
 function f() {
     local tmp="$(mktemp -t "yazi-cwd.XXXXXX")" cwd
@@ -499,11 +673,11 @@ function f() {
     rm -f -- "$tmp"
 }
 EOF
-    log_success "f() function set in $rc"
-  else
-    log_success "$rc not found, skipping"
-  fi
-done
+      DETAIL+="${DETAIL:+, }$(fn "$rc")"
+    fi
+  done
+  ok "${DETAIL:-no shell rc found}"
+fi
 
-log_warn "Run the following (or open a new terminal) to use the f() command:"
-log "  source ~/.zshrc   # or ~/.bashrc"
+saved "$YAZI_CONFIG_DIR"
+note "open a new terminal, or source ~/.zshrc or ~/.bashrc, to use f()"
